@@ -351,10 +351,10 @@ fn process_once(task: &Task, tools: &Tools, cancel: &AtomicBool, ctx: &eframe::e
     // Сайтове без собствен модул в yt-dlp (напр. bnt.bg): видеото се търси в HTML-а на страницата.
     // Защитната стена на bnt.bg (FortiWeb) пропуска само заявки, които изглеждат като от браузър:
     // пълен User-Agent, Referer и бисквитката от страницата — същото, което праща разширението в браузъра.
-    let (info, page_title, cookie, source) = match resolve(yt, &task.url, &sort, None, cancel) {
+    let (info, page_title, cookie, source) = match resolve(yt, &task.url, &sort, None, None, cancel) {
         Ok(info) => (info, None, String::new(), task.url.clone()),
         Err(e) if e.contains("Unsupported URL") => {
-            let (html, cookie) = fetch_page(&task.url, cancel)?;
+            let (html, cookie, jar) = fetch_page(&task.url, cancel)?;
             let html = html.replace("\\/", "/");
             let media = find_media_url(&html, &task.url).ok_or_else(|| {
                 if is_block_page(&html) {
@@ -363,7 +363,8 @@ fn process_once(task: &Task, tools: &Tools, cancel: &AtomicBool, ctx: &eframe::e
                     format!("Не е намерено видео на страницата ({e})")
                 }
             })?;
-            let info = resolve(yt, &media, &sort, Some(&task.url), cancel).map_err(|e| format!("{e}
+            let jar_path = (!cookie.is_empty()).then_some(jar.0.as_path());
+            let info = resolve(yt, &media, &sort, Some(&task.url), jar_path, cancel).map_err(|e| format!("{e}
 (видео от страницата: {media})"))?;
             note(task, format!("yt-dlp не поддържа страницата — видео от HTML: {media} (бисквитка: {})", if cookie.is_empty() { "няма" } else { "да" }));
             (info, find_og_title(&html), cookie, media)
@@ -389,7 +390,9 @@ fn process_once(task: &Task, tools: &Tools, cancel: &AtomicBool, ctx: &eframe::e
     };
     if !cookie.is_empty() {
         for s in &mut streams {
-            s.headers += &format!("Cookie: {cookie}\r\n");
+            if !s.headers.to_ascii_lowercase().contains("cookie:") {
+                s.headers += &format!("Cookie: {cookie}\r\n");
+            }
         }
     }
     // Директен файл: yt-dlp не знае кодеците, питаме ffprobe.
@@ -487,16 +490,27 @@ fn process_once(task: &Task, tools: &Tools, cancel: &AtomicBool, ctx: &eframe::e
             .arg("--downloader-args")
             .arg(format!("ffmpeg_o:{}", codec.join(" ")))
             .arg("-o")
-            .arg(&tmp)
+            .arg(tmp.to_string_lossy().replace('%', "%%"))
             .arg(&task.url);
         run_ytdlp_download(cmd, dur, cancel, progress)
     } else {
         run_direct(ff, &streams, vi, ai, start, dur, &codec, &tmp, cancel, progress)
     };
     // Начало след края на видеото: ffmpeg завършва „успешно“ с празен MP4 без нито един кадър.
+    // Прекъсната връзка по средата: клипът излиза значително по-къс от искания участък.
     let result = result.and_then(|()| {
-        let has_video = crate::media::probe(ff, &tmp).is_ok_and(|i| i.duration > 0.0 && i.width > 0);
-        if has_video { Ok(()) } else { Err("Не е свален нито един кадър — началото вероятно е след края на видеото.".to_string()) }
+        let info = crate::media::probe(ff, &tmp)
+            .ok()
+            .filter(|i| i.duration > 0.0 && i.width > 0)
+            .ok_or_else(|| "Не е свален нито един кадър — началото вероятно е след края на видеото.".to_string())?;
+        if duration.is_some_and(|d| cut_end < d - 3.0) && dur >= 5.0 && info.duration < dur - 3.0 {
+            return Err(format!(
+                "Сваленият клип е непълен ({} вместо {}) — връзката вероятно е прекъснала.",
+                fmt_secs(info.duration.round() as u32),
+                fmt_secs(dur.round() as u32),
+            ));
+        }
+        Ok(())
     });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
@@ -532,8 +546,9 @@ fn run_direct(
             if !s.headers.is_empty() {
                 cmd.arg("-headers").arg(&s.headers);
             }
-            // Заявки по 10 MB: YouTube бави една дълга заявка до ~0.6 MB/s.
-            cmd.args(["-request_size", "10000000"]);
+            // Без `-request_size`: той налага keep-alive и сървъри като bnt.bg затварят TLS връзката
+            // след първото парче (End of file / отрязан клип). При прекъсване ffmpeg се свързва отново.
+            cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5"]);
         }
         cmd.arg("-ss").arg(format!("{start:.3}")).arg("-t").arg(format!("{dur:.3}")).arg("-i").arg(&s.url);
     }
@@ -609,22 +624,34 @@ fn parse_hms(s: &str) -> Option<f64> {
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
+/// Временен файл, който се изтрива автоматично при напускане на обхвата.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `referer` — страницата, от която е взет линкът към видеото (заявката изглежда като от браузъра).
-fn resolve(yt: &Path, url: &str, sort: &str, referer: Option<&str>, cancel: &AtomicBool) -> Result<Value, String> {
+fn resolve(yt: &Path, url: &str, sort: &str, referer: Option<&str>, cookies: Option<&Path>, cancel: &AtomicBool) -> Result<Value, String> {
     let mut cmd = command(yt);
     cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8", "-f", "bv*+ba/b", "-S", sort]);
     if let Some(r) = referer {
         cmd.args(["--referer", r, "--user-agent", BROWSER_UA]);
+    }
+    if let Some(c) = cookies {
+        cmd.arg("--cookies").arg(c);
     }
     cmd.arg(url);
     let json = run_capture(cmd, cancel)?;
     serde_json::from_str(&json).map_err(|e| format!("Неразбираем отговор от yt-dlp: {e}"))
 }
 
-/// HTML-ът на страницата и бисквитките, които сайтът е дал („име=стойност; …“).
-fn fetch_page(url: &str, cancel: &AtomicBool) -> Result<(String, String), String> {
+/// HTML-ът на страницата, бисквитките („име=стойност; …“) и временният jar файл за yt-dlp.
+fn fetch_page(url: &str, cancel: &AtomicBool) -> Result<(String, String, TempFile), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let jar = std::env::temp_dir().join(format!("pp_cookies_{}_{nanos}.txt", std::process::id()));
+    let jar = TempFile(std::env::temp_dir().join(format!("pp_cookies_{}_{nanos}.txt", std::process::id())));
     let mut cmd = Command::new("curl.exe");
     cmd.creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -632,12 +659,11 @@ fn fetch_page(url: &str, cancel: &AtomicBool) -> Result<(String, String), String
         .args(["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"])
         .args(["-H", "Accept-Language: bg,en;q=0.8"])
         .arg("-c")
-        .arg(&jar)
+        .arg(&jar.0)
         .arg(url);
-    let html = run_capture(cmd, cancel).map_err(|e| format!("Страницата не може да се зареди: {e}"));
-    let cookie = std::fs::read_to_string(&jar).map(|j| cookie_header(&j)).unwrap_or_default();
-    let _ = std::fs::remove_file(&jar);
-    Ok((html?, cookie))
+    let html = run_capture(cmd, cancel).map_err(|e| format!("Страницата не може да се зареди: {e}"))?;
+    let cookie = std::fs::read_to_string(&jar.0).map(|j| cookie_header(&j)).unwrap_or_default();
+    Ok((html, cookie, jar))
 }
 
 /// Netscape cookie файл на curl → стойност за заглавката Cookie.
@@ -661,15 +687,21 @@ fn is_block_page(html: &str) -> bool {
 
 /// Първият линк към .m3u8 или .mp4 в страницата, като абсолютен URL.
 fn find_media_url(html: &str, page_url: &str) -> Option<String> {
-    let is_delim = |c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '=' | ' ' | '\n' | '\r' | '\t' | ',');
+    let is_delim = |c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ' ' | '\n' | '\r' | '\t' | ',' | ']' | '}' | '\\');
     let origin = page_url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
     let mut found = Vec::new();
     for ext in [".m3u8", ".mp4"] {
         for (pos, _) in html.match_indices(ext) {
             let begin = html[..pos].rfind(is_delim).map_or(0, |i| i + 1);
             let end = html[pos..].find(is_delim).map_or(html.len(), |i| pos + i);
-            let raw = html[begin..end].replace("&amp;", "&");
-            let url = if raw.starts_with("http") {
+            let mut raw = html[begin..end].replace("&amp;", "&");
+            // Незаграден HTML атрибут: src=https://… или src=/video.mp4
+            if !(raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("//") || raw.starts_with('/')) {
+                if let Some((_, rhs)) = raw.split_once('=') {
+                    raw = rhs.to_string();
+                }
+            }
+            let url = if raw.starts_with("http://") || raw.starts_with("https://") {
                 raw
             } else if raw.starts_with("//") {
                 format!("https:{raw}")
@@ -690,8 +722,11 @@ fn find_media_url(html: &str, page_url: &str) -> Option<String> {
 fn probe(ff: &Path, s: &Stream, cancel: &AtomicBool) -> Option<Value> {
     let mut cmd = command(&ff.with_file_name("ffprobe.exe"));
     cmd.args(["-v", "error", "-show_entries", "stream=codec_type,codec_name,height:format=duration", "-of", "json"]);
-    if s.url.starts_with("http") && !s.headers.is_empty() {
-        cmd.arg("-headers").arg(&s.headers);
+    if s.url.starts_with("http") {
+        if !s.headers.is_empty() {
+            cmd.arg("-headers").arg(&s.headers);
+        }
+        cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5"]);
     }
     cmd.arg(&s.url);
     serde_json::from_str(&run_capture(cmd, cancel).ok()?).ok()
@@ -751,6 +786,10 @@ pub(crate) fn run_ffmpeg(mut cmd: Command, dur: f64, cancel: &AtomicBool, on_pro
     };
     let err = t_err.join().unwrap_or_default();
     if status.success() {
+        // При прекъсната HTTP връзка ffmpeg понякога завършва с код 0, но с отрязан файл.
+        if err.contains("Error during demuxing: I/O error") || err.contains("partial file") {
+            return Err(format!("ffmpeg (прекъснато сваляне): {}", tail(&err, 15)));
+        }
         Ok(())
     } else {
         Err(format!("ffmpeg: {}", tail(&err, 15)))
@@ -822,6 +861,19 @@ mod tests {
         let jar = "# Netscape HTTP Cookie File\n# https://curl.se/docs/http-cookies.html\n\n#HttpOnly_bnt.bg\tFALSE\t/\tFALSE\t1824700000\tcookiesession1\t678B76\nbnt.bg\tFALSE\t/\tFALSE\t0\tlang\tbg\r\n";
         assert_eq!(cookie_header(jar), "cookiesession1=678B76; lang=bg");
         assert_eq!(cookie_header(""), "");
+    }
+
+    #[test]
+    fn media_url_with_query_params() {
+        let page = "https://bnt.bg/news/test.html";
+        let html = r#"<source src="https://cdn.example.com/v.m3u8?token=abc123&amp;exp=999">"#;
+        assert_eq!(find_media_url(html, page).as_deref(), Some("https://cdn.example.com/v.m3u8?token=abc123&exp=999"));
+        let html2 = r#"var u = 'https://cdn.example.com/play?id=1&file=clip.mp4&sig=xyz';"#;
+        assert_eq!(find_media_url(html2, page).as_deref(), Some("https://cdn.example.com/play?id=1&file=clip.mp4&sig=xyz"));
+        let html3 = r#"<video src=https://bnt.bg/f/v.mp4?k=1></video>"#;
+        assert_eq!(find_media_url(html3, page).as_deref(), Some("https://bnt.bg/f/v.mp4?k=1"));
+        let html4 = r#"<source src="/f/video.mp4?t=5">"#;
+        assert_eq!(find_media_url(html4, page).as_deref(), Some("https://bnt.bg/f/video.mp4?t=5"));
     }
 
     /// Реално сваляне от YouTube: `cargo test -- --ignored --nocapture`
@@ -912,5 +964,28 @@ mod tests {
         let r = process(&task, &tools, &AtomicBool::new(false), &eframe::egui::Context::default());
         println!("past end: {r:?}");
         assert!(r.is_err_and(|e| e.contains("след края")));
+    }
+
+    /// bnt.bg откъс > 10 MB (41 сек в 1080p): без -request_size трябва да се свали целият, без отрязване.
+    #[test]
+    #[ignore]
+    fn download_bnt_over_10mb() {
+        let tools = Tools::find();
+        let out_dir = std::env::temp_dir().join("pp_downloader_test");
+        let task = Task {
+            url: "https://bnt.bg/news/selo-julyunica-351926news.html".into(),
+            name: "selo_julyunica_test".into(),
+            cut_start: 14 * 60 + 48,
+            cut_end: 15 * 60 + 29,
+            label: "00-14-53_00-15-24".into(),
+            marks: (5.0, 36.0),
+            opts: Options { out_dir, precise: false, max_res: 0, crf: 16 },
+            state: Default::default(),
+        };
+        let path = process(&task, &tools, &AtomicBool::new(false), &eframe::egui::Context::default()).unwrap();
+        let info = crate::media::probe(&tools.ffmpeg.unwrap(), &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        println!("bnt >10MB: duration={:.2}s {}x{} audio={}", info.duration, info.width, info.height, info.has_audio);
+        assert!(info.duration >= 40.5 && info.width == 1920 && info.has_audio, "duration {}", info.duration);
     }
 }

@@ -199,6 +199,16 @@ impl Mask {
         }
     }
 
+    /// Премахва участък `k`; ако не остане видим участък, маската остава скрита (не „през целия клип“).
+    fn remove_span(&mut self, k: usize) {
+        if k < self.spans.len() {
+            self.spans.remove(k);
+            if self.spans.iter().all(|s| s[1] - s[0] <= 1e-3) {
+                self.spans = vec![[0.0, 0.0]];
+            }
+        }
+    }
+
     /// Правоъгълник или елипса, вписани в кутията между два ъгъла.
     fn shape_points(kind: Kind, a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
         let (x0, x1, y0, y1) = (a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]));
@@ -276,21 +286,43 @@ pub struct EditState {
 impl EditState {
     /// Откъсът е сменен с нов таймкод: IN/OUT стават новите граници, а маските се местят
     /// с `shift` секунди (новото начало на файла е с толкова по-рано), за да останат върху същите кадри.
+    /// Не реже и не трие участъци веднага — при ръчно писане на цифри междинната стойност
+    /// не бива да затрие маската; изрязването става при отваряне на новия клип (`clamp_to`).
     pub fn retime(&mut self, shift: f64, in_t: f64, out_t: f64) {
         self.in_t = in_t;
         self.out_t = out_t;
-        self.masks.retain_mut(|m| {
+        for m in &mut self.masks {
             for k in &mut m.keys {
                 k.t += shift;
             }
-            if m.spans.is_empty() {
-                return true; // през целия клип
+            for s in &mut m.spans {
+                s[0] += shift;
+                s[1] += shift;
+            }
+        }
+    }
+
+    /// Ограничава fade_in и fade_out, за да не се разминават и да остават в IN–OUT.
+    pub fn clamp_fades(&mut self) {
+        let dur = (self.out_t - self.in_t).max(0.0);
+        self.fade_in = self.fade_in.clamp(0.0, dur);
+        self.fade_out = self.fade_out.clamp(0.0, (dur - self.fade_in).max(0.0));
+    }
+
+    /// При отваряне на клип: ограничава IN/OUT, fade-овете и участъците на маските в [0, duration].
+    fn clamp_to(&mut self, duration: f64, fps: f64) {
+        let fl = 1.0 / fps;
+        self.in_t = snap(self.in_t, fps).clamp(0.0, (duration - fl).max(0.0));
+        self.out_t = snap(self.out_t, fps).min(duration).max(self.in_t + fl);
+        self.clamp_fades();
+        self.masks.retain_mut(|m| {
+            if m.spans.is_empty() || m.spans.iter().all(|s| s[1] - s[0] <= 1e-3) {
+                return true;
             }
             m.spans.retain_mut(|s| {
-                *s = [(s[0] + shift).max(0.0), s[1] + shift];
-                s[1] > s[0]
+                *s = [s[0].clamp(0.0, duration), s[1].clamp(0.0, duration)];
+                s[1] - s[0] > 1e-3
             });
-            // Всичките ѝ участъци са извън новия откъс — иначе празното би значело „през целия клип“.
             !m.spans.is_empty()
         });
     }
@@ -454,13 +486,11 @@ impl Editor {
         let pw = (info.width as usize).min(PREVIEW_MAX_W) / 2 * 2;
         let ph = (((pw as f64 * info.height as f64 / info.width as f64).round() as usize) / 2 * 2).max(2);
 
-        let fl = 1.0 / info.fps;
         let mut state = saved.unwrap_or_else(|| {
             let (a, b) = marks.unwrap_or((0.0, info.duration));
             EditState { in_t: a, out_t: b, ..Default::default() }
         });
-        state.in_t = snap(state.in_t, info.fps).clamp(0.0, (info.duration - fl).max(0.0));
-        state.out_t = snap(state.out_t, info.fps).min(info.duration).max(state.in_t + fl);
+        state.clamp_to(info.duration, info.fps);
 
         let audio = if info.has_audio { AudioOut::new() } else { None };
         let audio_data = Arc::new(Mutex::new(None));
@@ -748,10 +778,12 @@ impl Editor {
 
     fn set_in(&mut self, t: f64) {
         self.state.in_t = snap(t, self.info.fps).clamp(0.0, self.state.out_t - self.frame_len());
+        self.state.clamp_fades();
     }
 
     fn set_out(&mut self, t: f64) {
         self.state.out_t = snap(t, self.info.fps).clamp(self.state.in_t + self.frame_len(), self.info.duration);
+        self.state.clamp_fades();
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -1509,10 +1541,7 @@ impl Editor {
                             });
                         }
                         if let Some(k) = drop_span {
-                            m.spans.remove(k);
-                            if m.spans.iter().all(|s| s[1] - s[0] <= 1e-3) && !m.spans.is_empty() {
-                                m.spans = vec![[0.0, 0.0]];
-                            }
+                            m.remove_span(k);
                         }
                         if !m.spans.is_empty() && ui.small_button("Видима през целия клип").clicked() {
                             m.spans.clear();
@@ -2038,6 +2067,29 @@ mod tests {
         assert!(!m.spans.is_empty() && !(0..100).any(|k| m.active_at(k as f64 * 0.1)));
         m.show_from(2.0, 10.0);
         assert_eq!(m.spans, vec![[2.0, 10.0]]);
+        // Изтриването на последния видим участък оставя маската скрита, а не „през целия клип“.
+        m.remove_span(0);
+        assert!(!m.spans.is_empty() && !m.active_at(5.0));
+    }
+
+    #[test]
+    fn retime_is_reversible_and_fades_clamp() {
+        let mut m = Mask::new(Kind::Rect, vec![[0.1, 0.1], [0.2, 0.1], [0.2, 0.2]]);
+        m.spans = vec![[5.0, 20.0]];
+        let mut st = EditState { in_t: 5.0, out_t: 25.0, masks: vec![m], fade_in: 4.0, fade_out: 4.0, ..Default::default() };
+        // Междинно преместване при писане на цифри не изтрива маската и е обратимо.
+        st.retime(-180.0, 5.0, 25.0);
+        assert_eq!(st.masks.len(), 1);
+        st.retime(180.0, 5.0, 25.0);
+        assert_eq!(st.masks[0].spans, vec![[5.0, 20.0]]);
+        // Свиване на IN–OUT до 5 сек ограничава fade_in + fade_out до 5 сек.
+        st.out_t = 10.0;
+        st.clamp_fades();
+        assert!(st.fade_in + st.fade_out <= 5.0 + 1e-6);
+        // При отваряне на нов клип излезлите извън [0, duration] маски отпадат.
+        st.retime(-100.0, 0.0, 10.0);
+        st.clamp_to(10.0, 25.0);
+        assert!(st.masks.is_empty());
     }
 
     #[test]

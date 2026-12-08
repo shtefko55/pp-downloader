@@ -1267,9 +1267,7 @@ fn typed_field(ui: &mut egui::Ui, fid: egui::Id, v: &mut u32, max: u32, hint: &s
     }
     text.retain(|c| c.is_ascii_digit());
     if out.response.changed() {
-        if let Ok(n) = text.parse::<u32>() {
-            *v = n.min(max);
-        }
+        *v = text.parse::<u32>().map_or(0, |n| n.min(max));
     }
     if out.response.lost_focus() && text.is_empty() {
         *v = 0;
